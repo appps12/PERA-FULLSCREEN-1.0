@@ -1,84 +1,4 @@
 
-name: Build PERA Fullscreen APK
-
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
-
-permissions:
-  contents: read
-
-jobs:
-  build:
-    runs-on: ubuntu-22.04
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
-
-      - name: Install Android NDK
-        run: sdkmanager "ndk;25.2.9519653"
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
-
-      - name: Download modified project ZIP
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          ASSET_URL=$(curl -fsSL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/releases/tags/v1.0" \
-            | jq -r '.assets[] | select(.name == "PERA_FULLSCREEN-PERA-CORRECOES_SEM_WORKFLOW.zip") | .url')
-          test -n "$ASSET_URL"
-          curl -fL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/octet-stream" \
-            "$ASSET_URL" -o project.zip
-          unzip -Z1 project.zip | grep -q '^PERA_FULLSCREEN-PERA-CORRECOES/Cargo.toml$'
-          unzip -Z1 project.zip | grep -q '^PERA_FULLSCREEN-PERA-CORRECOES/Cargo.lock$'
-
-      - name: Extract modified project
-        run: |
-          set -euo pipefail
-          unzip -q project.zip
-          test -f PERA_FULLSCREEN-PERA-CORRECOES/android/app/build.gradle
-          test -f PERA_FULLSCREEN-PERA-CORRECOES/Cargo.lock
-
-      - name: Configure Android SDK
-        run: |
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > PERA_FULLSCREEN-PERA-CORRECOES/android/local.properties
-
-      - name: Fetch locked Rust dependencies
-        working-directory: PERA_FULLSCREEN-PERA-CORRECOES
-        run: cargo fetch --locked
-
       - name: Fix SDL2 library copy
         shell: bash
         run: |
@@ -89,66 +9,32 @@ jobs:
 
           python3 - "$BUILD_RS" <<'PY'
           import pathlib
+          import re
           import sys
 
           path = pathlib.Path(sys.argv[1])
           source = path.read_text()
 
-          start = source.find("fn copy_library_file(")
-          end = source.find("\nfn copy_dynamic_libraries(", start)
+          pattern = r'(fn copy_library_file\(.*?\n\})'
+          match = re.search(pattern, source, re.S)
 
-          if start < 0 or end < 0:
-              raise SystemExit("Não foi possível localizar a função de cópia SDL2.")
+          if not match:
+              raise SystemExit("Função copy_library_file não encontrada.")
 
-          function = source[start:end]
+          function = match.group(1)
 
-          old = '''    let deps_path = target_path.join("deps");
-          for path in &[target_path, &deps_path] {'''
-
+          old = '    let deps_path = target_path.join("deps");'
           new = '''    let deps_path = target_path.join("deps");
-          fs::create_dir_all(&deps_path)
-              .expect("Could not create SDL2 dependencies directory");
-          for path in &[target_path, &deps_path] {'''
+              fs::create_dir_all(&deps_path)
+                  .expect("Could not create SDL2 deps directory");'''
 
           if function.count(old) != 1:
-              raise SystemExit("Trecho esperado não encontrado na função SDL2.")
+              raise SystemExit("Trecho de criação da pasta não encontrado.")
 
           function = function.replace(old, new, 1)
-          source = source[:start] + function + source[end:]
+          source = source[:match.start(1)] + function + source[match.end(1):]
 
-          old_filter = '''                        } else if file_type.is_file() {
-                            copy_library_file(&entry.path(), &target_path)'''
-
-          new_filter = '''                        } else if file_type.is_file() && entry.file_name().to_string_lossy().contains(".so") {
-                            copy_library_file(&entry.path(), &target_path)'''
-
-          if source.count(old_filter) != 1:
-              raise SystemExit("Filtro de bibliotecas SDL2 não encontrado.")
-
-          source = source.replace(old_filter, new_filter, 1)
           path.write_text(source)
-
           print("Correção SDL2 aplicada com sucesso.")
           PY
-
-      - name: Build modified APK
-        working-directory: PERA_FULLSCREEN-PERA-CORRECOES/android
-        run: gradle assembleRelease --no-daemon
-
-      - name: Verify APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK=$(find PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -n1)
-          test -n "$APK"
-          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtouchHLE.so'
-          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
-          echo "APK verificado: $APK"
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: PERA-FULLSCREEN-1.0-APK
-          path: PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
           
