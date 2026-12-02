@@ -1,3 +1,4 @@
+
 name: Android APK Build
 
 on:
@@ -26,6 +27,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install Android NDK
         run: sdkmanager "ndk;25.2.9519653"
@@ -73,3 +76,4 @@ jobs:
           name: PERA-FULLSCREEN-1.0-APK
           path: PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+          
