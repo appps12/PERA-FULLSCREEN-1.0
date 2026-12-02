@@ -41,6 +41,11 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
 
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
       - name: Download project ZIP from Release v1.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -66,9 +71,7 @@ jobs:
 
       - name: Build APK
         working-directory: PERA_FULLSCREEN-PERA-CORRECOES/android
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+        run: gradle assembleRelease --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
