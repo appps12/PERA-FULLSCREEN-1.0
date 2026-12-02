@@ -83,20 +83,52 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           BUILD_RS="$(find "$HOME/.cargo/git/checkouts" -path '*/sdl2-sys/build.rs' -type f -print -quit)"
           test -n "$BUILD_RS"
+
           python3 - "$BUILD_RS" <<'PY'
           import pathlib
           import sys
 
           path = pathlib.Path(sys.argv[1])
           source = path.read_text()
-          old = '                        } else if file_type.is_file() {\n                            copy_library_file(&entry.path(), &target_path)'
-          new = '                        } else if file_type.is_file() && entry.file_name().to_string_lossy().contains(".so") {\n                            copy_library_file(&entry.path(), &target_path)'
-          if source.count(old) != 1:
-              raise SystemExit("SDL2 build.rs inesperado; compilação interrompida.")
-          path.write_text(source.replace(old, new))
-          print("Filtro SDL2 corrigido.")
+
+          start = source.find("fn copy_library_file(")
+          end = source.find("\nfn copy_dynamic_libraries(", start)
+
+          if start < 0 or end < 0:
+              raise SystemExit("Não foi possível localizar a função de cópia SDL2.")
+
+          function = source[start:end]
+
+          old = '''    let deps_path = target_path.join("deps");
+          for path in &[target_path, &deps_path] {'''
+
+          new = '''    let deps_path = target_path.join("deps");
+          fs::create_dir_all(&deps_path)
+              .expect("Could not create SDL2 dependencies directory");
+          for path in &[target_path, &deps_path] {'''
+
+          if function.count(old) != 1:
+              raise SystemExit("Trecho esperado não encontrado na função SDL2.")
+
+          function = function.replace(old, new, 1)
+          source = source[:start] + function + source[end:]
+
+          old_filter = '''                        } else if file_type.is_file() {
+                            copy_library_file(&entry.path(), &target_path)'''
+
+          new_filter = '''                        } else if file_type.is_file() && entry.file_name().to_string_lossy().contains(".so") {
+                            copy_library_file(&entry.path(), &target_path)'''
+
+          if source.count(old_filter) != 1:
+              raise SystemExit("Filtro de bibliotecas SDL2 não encontrado.")
+
+          source = source.replace(old_filter, new_filter, 1)
+          path.write_text(source)
+
+          print("Correção SDL2 aplicada com sucesso.")
           PY
 
       - name: Build modified APK
@@ -104,12 +136,14 @@ jobs:
         run: gradle assembleRelease --no-daemon
 
       - name: Verify APK
+        shell: bash
         run: |
           set -euo pipefail
           APK=$(find PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -n1)
           test -n "$APK"
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtouchHLE.so'
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
+          echo "APK verificado: $APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
