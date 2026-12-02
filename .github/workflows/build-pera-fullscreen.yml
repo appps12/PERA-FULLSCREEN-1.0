@@ -1,5 +1,5 @@
 
-      - name: Fix SDL2 library copy
+       name: Fix SDL2 library copy
         shell: bash
         run: |
           set -euo pipefail
