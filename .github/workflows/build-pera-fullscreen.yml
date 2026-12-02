@@ -1,121 +1,523 @@
-name: Build PERA Fullscreen APK
+name: Build HyperHLE
 
 on:
   workflow_dispatch:
+    inputs:
+      capture_interface:
+        description: Exercise the picker and iOS host and upload screenshots against iOS 6 UIKit
+        type: boolean
+        default: false
+      publish_hyperhle_release:
+        description: Publish a HyperHLE release (after all builds succeed)
+        type: boolean
+        default: false
   push:
-    branches:
-      - main
+    branches: [ "trunk" ]
+  pull_request:
+    branches: [ "trunk" ]
+  create: # for tags
 
-permissions:
-  contents: read
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Runs on trunk queue instead of cancelling each other: a cancelled run never
+  # publishes its release, so frequent pushes could otherwise hold releases
+  # back indefinitely. Queued runs start after the previous one finishes and
+  # so see any tag it published.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/trunk' }}
 
 jobs:
-  build:
-    runs-on: ubuntu-22.04
+  build-osx:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            arch: x86_64
+            artifact: HyperHLE_macOS_x86_64
+          - target: aarch64-apple-darwin
+            # The hosted ARM pool can fail to acquire a runner. Apple's Intel
+            # SDK can cross-compile the same ARM executable with cargo's target.
+            runner: macos-15-intel
+            arch: arm64
+            artifact: HyperHLE_macOS_AArch64
+    runs-on: ${{ matrix.runner }}
+
+    steps:  
+      - name: Checkout touchHLE
+        uses: actions/checkout@main
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          fetch-tags: true
+          
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@master
+        with:
+          cache-on-failure: true
+
+      - name: Try to get cached copy of Boost  
+        id: cache-boost  
+        uses: actions/cache@main
+        with:  
+          path: vendor/boost  
+          key: boost_1_81_0_macos  
+          
+      - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}  
+        name: Download Boost  
+        run: curl -L -O "https://archives.boost.io/release/1.81.0/source/boost_1_81_0.tar.gz"  
+        
+      - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}  
+        name: Extract Boost  
+        run: mkdir -p vendor && tar xzf boost_1_81_0.tar.gz -C vendor && mv vendor/boost_1_81_0 vendor/boost  
+
+      - name: Setup CMake
+        uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.29.0"
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      # TestApp is built with LLVM 12 against the common-3.0 SDK, as in
+      # touchHLE's CI. These steps were removed in 49d9d48e.
+      - name: Try to get cached copy of LLVM
+        if: ${{ matrix.target == 'x86_64-apple-darwin' }}
+        id: cache-llvm
+        uses: actions/cache@main
+        with:
+          path: tests/llvm
+          key: llvm_12_0_0_macOS_x64
+
+      - if: ${{ matrix.target == 'x86_64-apple-darwin' && steps.cache-llvm.outputs.cache-hit != 'true' }}
+        name: Download LLVM
+        run: curl -L -O "https://github.com/llvm/llvm-project/releases/download/llvmorg-12.0.0/clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz"
+
+      - if: ${{ matrix.target == 'x86_64-apple-darwin' && steps.cache-llvm.outputs.cache-hit != 'true' }}
+        name: Extract LLVM
+        run: tar -xf clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz && mkdir tests/llvm && mv clang+llvm-12.0.0-x86_64-apple-darwin/* tests/llvm
+
+      - name: Get copy of common-3.0-sdk
+        if: ${{ matrix.target == 'x86_64-apple-darwin' }}
+        run: cd tests && curl -L https://github.com/touchHLE/common-3.0-sdk/releases/latest/download/common-3.0.sdk-macOS-universal.tar.gz | tar xzv
+
+      - name: Test
+        if: ${{ matrix.target == 'x86_64-apple-darwin' }}
+        run: cargo test --target ${{ matrix.target }}
+        
+      - name: Build  
+        run: cargo build --target ${{ matrix.target }} --release
+
+      - name: Verify macOS executable architecture
+        run: lipo target/${{ matrix.target }}/release/touchHLE -verify_arch ${{ matrix.arch }}
+
+      - name: Create .app bundle and DMG
+        # `hdiutil create` periodically fails on the `macos-15-arm64` GitHub
+        # Actions runners with `hdiutil: create failed - Resource busy` when
+        # Spotlight (`mds`/`mds_stores`) decides to index `touchHLE-dmg-src`
+        # at the same moment hdiutil tries to snapshot it, or when a stale
+        # `/Volumes/touchHLE` from a previous run hasn't fully detached.
+        # Mirror the workaround Apple documents in TN2065 / `hdiutil(1)` —
+        # detach any stray attachment, pass `-ov` so an existing image is
+        # overwritten cleanly, and retry a few times. See
+        # <https://developer.apple.com/library/archive/technotes/tn2065/_index.html>.
+        run: |
+          set -eu
+          cd dev-scripts
+          ./make-macos-bundle.sh \
+            ../target/${{ matrix.target }}/release/touchHLE \
+            "`cargo run --package touchHLE_version`" \
+            "`cargo run --package touchHLE_version -- --branding`"
+          mkdir touchHLE-dmg-src
+          mv *.app touchHLE-dmg-src/
+          # Forbid Spotlight from indexing the staging folder so it can't
+          # race with hdiutil for an exclusive handle.
+          touch touchHLE-dmg-src/.metadata_never_index || true
+          # Tear down any stale mount left over from a previous run.
+          if [ -d "/Volumes/touchHLE" ]; then
+            hdiutil detach -force "/Volumes/touchHLE" || true
+          fi
+          # Retry hdiutil up to 5 times with growing back-off.
+          attempt=1
+          max_attempts=5
+          until hdiutil create -ov -volname touchHLE \
+              -srcfolder touchHLE-dmg-src touchHLE.dmg; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "hdiutil create still failed after $max_attempts attempts" >&2
+              exit 1
+            fi
+            sleep_secs=$((attempt * 5))
+            echo "hdiutil create failed (attempt $attempt); retrying in ${sleep_secs}s" >&2
+            if [ -d "/Volumes/touchHLE" ]; then
+              hdiutil detach -force "/Volumes/touchHLE" || true
+            fi
+            sleep "$sleep_secs"
+            attempt=$((attempt + 1))
+          done
+          mv touchHLE.dmg ../touchHLE_${{ matrix.target }}.dmg
+          
+      - uses: actions/upload-artifact@main
+        with:
+          name: ${{ matrix.artifact }}
+          path: touchHLE_${{ matrix.target }}.dmg
+
+  build-linux:
+    runs-on: ubuntu-latest
+    env:
+      # GCC 15 defaults to C23; bundled SDL2 uses bool/true/false as identifiers.
+      # https://gcc.gnu.org/gcc-15/porting_to.html#c23
+      CFLAGS: -std=gnu17
 
     steps:
-      - name: Checkout workflow repository
-        uses: actions/checkout@v4
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
+      - name: Checkout touchHLE
+        uses: actions/checkout@main
         with:
-          distribution: temurin
-          java-version: '17'
+          submodules: recursive
+          fetch-depth: 0
+          fetch-tags: true
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install Linux build dependencies
+        # SDL2 and openal-soft are built from source (the `static` feature uses
+        # the `bundled` SDL2 build), so the development headers for the audio,
+        # video and input backends they detect must be available.
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            build-essential \
+            pkg-config \
+            libasound2-dev \
+            libpulse-dev \
+            libsndio-dev \
+            libdbus-1-dev \
+            libudev-dev \
+            libx11-dev \
+            libxext-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxss-dev \
+            libxxf86vm-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@master
+
+      - name: Try to get cached copy of Boost
+        id: cache-boost
+        uses: actions/cache@main
         with:
-          packages: platform-tools
+          path: vendor/boost
+          key: boost_1_81_0_linux
 
-      - name: Install Android NDK
-        run: sdkmanager "ndk;25.2.9519653"
+      - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}
+        name: Download Boost
+        run: curl -L -O "https://archives.boost.io/release/1.81.0/source/boost_1_81_0.tar.gz"
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+      - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}
+        name: Extract Boost
+        run: mkdir -p vendor && tar xzf boost_1_81_0.tar.gz -C vendor && mv vendor/boost_1_81_0 vendor/boost
+
+      - name: Setup CMake
+        uses: lukka/get-cmake@latest
         with:
-          targets: aarch64-linux-android
+          cmakeVersion: "~3.29.0"
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+      - name: Build
+        run: cargo build --release
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Create bundle
+        run: cd dev-scripts && ./make-linux-bundle.sh ../target/release/touchHLE && mv touchHLE_linux_bundle/ ..
+
+      - uses: actions/upload-artifact@main
         with:
-          gradle-version: '8.11.1'
+          name: HyperHLE_Linux_x86_64
+          path: touchHLE_linux_bundle/
 
-      - name: Download modified project ZIP from Release v1.0
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
+      - name: Capture the SDL picker
+        if: inputs.capture_interface
         run: |
-          set -euo pipefail
-          ASSET_URL=$(curl -fsSL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/releases/tags/v1.0" \
-            | jq -r '.assets[] | select(.name == "PERA_FULLSCREEN-PERA-CORRECOES_SEM_WORKFLOW.zip") | .url')
-          test -n "$ASSET_URL"
-          curl -fL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/octet-stream" \
-            "$ASSET_URL" -o project.zip
-          unzip -Z1 project.zip | grep -q '^PERA_FULLSCREEN-PERA-CORRECOES/Cargo.toml$'
-          unzip -Z1 project.zip | grep -q '^PERA_FULLSCREEN-PERA-CORRECOES/Cargo.lock$'
+          sudo apt-get install -y xvfb xauth xdotool imagemagick python3-pil tesseract-ocr
+          xvfb-run -a -s "-screen 0 1280x1200x24" /usr/bin/python3 dev-scripts/interface/picker.py ui-capture/picker
 
-      - name: Extract modified project
-        run: |
-          set -euo pipefail
-          unzip -q project.zip
-          test -d PERA_FULLSCREEN-PERA-CORRECOES
-          test -f PERA_FULLSCREEN-PERA-CORRECOES/android/app/build.gradle
-          test -f PERA_FULLSCREEN-PERA-CORRECOES/Cargo.lock
-
-      - name: Configure Android SDK path
-        run: |
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > PERA_FULLSCREEN-PERA-CORRECOES/android/local.properties
-
-      - name: Fetch locked Rust dependencies
-        working-directory: PERA_FULLSCREEN-PERA-CORRECOES
-        run: cargo fetch --locked
-
-      - name: Patch SDL2 Android library-copy filter
-        shell: bash
-        run: |
-          set -euo pipefail
-          BUILD_RS="$(find "$HOME/.cargo/git/checkouts" -path '*/sdl2-sys/build.rs' -type f -print -quit)"
-          test -n "$BUILD_RS"
-          python3 - "$BUILD_RS" <<'PY'
-          import pathlib
-          import sys
-
-          path = pathlib.Path(sys.argv[1])
-          source = path.read_text()
-          old = '                        } else if file_type.is_file() {\n                            copy_library_file(&entry.path(), &target_path)'
-          new = '                        } else if file_type.is_file() && entry.file_name().to_string_lossy().contains(".so") {\n                            copy_library_file(&entry.path(), &target_path)'
-          if source.count(old) != 1:
-              raise SystemExit("SDL2 build.rs did not match the expected dependency; stopping safely")
-          path.write_text(source.replace(old, new))
-          print("SDL2 build.rs patched:", path)
-          PY
-
-      - name: Build modified Android APK
-        working-directory: PERA_FULLSCREEN-PERA-CORRECOES/android
-        run: gradle assembleRelease --no-daemon
-
-      - name: Verify APK and native libraries
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK=$(find PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -n1)
-          test -n "$APK"
-          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtouchHLE.so'
-          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
-          echo "APK verified: $APK"
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && inputs.capture_interface }}
         with:
-          name: PERA-FULLSCREEN-1.0-APK
-          path: PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/release/*.apk
+          name: Picker-screenshots
+          path: ui-capture/picker
           if-no-files-found: error
+
+  build-android:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:  
+    - name: Checkout touchHLE
+      uses: actions/checkout@main
+      with:
+        submodules: recursive
+        fetch-depth: 0
+        fetch-tags: true
+
+    - name: Cache Rust build artifacts
+      uses: actions/cache@main
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-
+          
+    - name: Try to get cached copy of Boost  
+      id: cache-boost  
+      uses: actions/cache@main
+      with:  
+        path: vendor/boost  
+        key: boost_1_81_0  
+
+    - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}  
+      name: Download Boost  
+      run: curl -L -o boost_1_81_0.7z "https://archives.boost.io/release/1.81.0/source/boost_1_81_0.7z"  
+
+    - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}  
+      name: Extract Boost  
+      run: 7z -ovendor x boost_1_81_0.7z && mv vendor/boost_1_81_0 vendor/boost  
+
+    - name: Try to get cached copy of cmake  
+      id: cache-cmake  
+      uses: actions/cache@main
+      with:  
+        path: vendor/cmake  
+        key: cmake_3_31_6_linux  
+
+    - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}  
+      name: Download Cmake  
+      run: curl -L -O "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz"  
+
+    - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}  
+      name: Extract Cmake  
+      run: tar xzvf "cmake-3.31.6-linux-x86_64.tar.gz" -C vendor && mv vendor/cmake-3.31.6-linux-x86_64 vendor/cmake  
+
+    - name: Install AArch64 Android Rust toolchain  
+      run: rustup target add aarch64-linux-android  
+
+    - name: Install cargo-ndk  
+      run: cargo install cargo-ndk@3.5.4  
+
+    - name: Try to get a cached copy of Gradle  
+      id: cache-gradle  
+      uses: actions/cache@main
+      with:  
+        path: gradle  
+        key: gradle-8.11.1  
+
+    - if: ${{ steps.cache-gradle.outputs.cache-hit != 'true' }}  
+      name: Download Gradle  
+      run: curl -L -o gradle-8.11.1-bin.zip "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip"  
+
+    - if: ${{ steps.cache-gradle.outputs.cache-hit != 'true' }}  
+      name: Extract Gradle  
+      run: 7z -ogradle x gradle-8.11.1-bin.zip  
+
+    - name: Try to get a cached copy of Android NDK  
+      id: cache-android-ndk  
+      uses: actions/cache@main
+      with:  
+        path: android-ndk  
+        key: android-ndk-r25c  
+
+    - if: ${{ steps.cache-android-ndk.outputs.cache-hit != 'true' }}  
+      name: Download Android NDK  
+      run: curl -L -o android-ndk-r25c-linux.zip "https://dl.google.com/android/repository/android-ndk-r25c-linux.zip"  
+
+    - if: ${{ steps.cache-android-ndk.outputs.cache-hit != 'true' }}  
+      name: Extract Android NDK  
+      run: 7z -oandroid-ndk -snld x android-ndk-r25c-linux.zip  
+
+    - name: Link Android NDK  
+      run: ln -s $PWD'/android-ndk/android-ndk-r25c' $ANDROID_SDK_ROOT'/ndk/25.2.9519653'  
+
+    - name: Generate local.properties file  
+      run: echo 'sdk.dir='$ANDROID_SDK_ROOT > android/local.properties  
+
+    - name: Set up JDK 17  
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    # SDL's checked-in wrapper was generated by Gradle 3.4, whose JARs are
+    # non-reproducible. Regenerate it with our installed Gradle before the
+    # checksum validation, without resolving the Android project's plugins.
+    # https://github.com/gradle/actions/blob/v4/docs/wrapper-validation.md#unverifiable-wrapper-jars
+    - name: Regenerate the legacy SDL Gradle wrapper
+      run: |
+        wrapper_project=$(mktemp -d)
+        touch "$wrapper_project/settings.gradle"
+        gradle/gradle-8.11.1/bin/gradle -p "$wrapper_project" wrapper --gradle-version 7.3 --distribution-type bin --no-daemon
+        cp "$wrapper_project/gradle/wrapper/gradle-wrapper.jar" vendor/SDL/android-project/gradle/wrapper/gradle-wrapper.jar
+
+    - name: Cache Android Gradle dependencies
+      uses: gradle/actions/setup-gradle@v4
+      with:
+        cache-read-only: false
+
+    - name: Build for Android  
+      run: cd android && ../gradle/gradle-8.11.1/bin/gradle assembleRelease && mv app/build/outputs/apk/release/HyperHLE-Reborn-release.apk ../HyperHLE-Reborn.apk  
+      env:  
+        HYPERHLE_KEYSTORE_B64: ${{ secrets.HYPERHLE_KEYSTORE_B64 }}
+        HYPERHLE_KEYSTORE_PASSWORD: ${{ secrets.HYPERHLE_KEYSTORE_PASSWORD }}
+        HYPERHLE_KEY_ALIAS: ${{ secrets.HYPERHLE_KEY_ALIAS }}
+        ANDROID_NDK_ROOT: '/usr/local/lib/android/sdk/ndk/25.2.9519653'  
+        CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake  
+
+    - name: Apply APK v3 key-rotation lineage (if configured)
+      env:
+        HYPERHLE_KEY_LINEAGE_B64: ${{ secrets.HYPERHLE_KEY_LINEAGE_B64 }}
+        HYPERHLE_KEYSTORE_B64: ${{ secrets.HYPERHLE_KEYSTORE_B64 }}
+        HYPERHLE_KEYSTORE_PASSWORD: ${{ secrets.HYPERHLE_KEYSTORE_PASSWORD }}
+        HYPERHLE_KEY_ALIAS: ${{ secrets.HYPERHLE_KEY_ALIAS }}
+      run: |
+        set -euo pipefail
+        if [ -z "${HYPERHLE_KEY_LINEAGE_B64:-}" ] || [ -z "${HYPERHLE_KEYSTORE_B64:-}" ]; then
+          exit 0
+        fi
+        APKSIGNER="$(ls -1 "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | sort -V | tail -n1)"
+        KS_TMP="$(mktemp --suffix=.keystore)"
+        LIN_TMP="$(mktemp --suffix=.lineage)"
+        trap 'rm -f "$KS_TMP" "$LIN_TMP"' EXIT
+        printf '%s' "$HYPERHLE_KEYSTORE_B64" | base64 -d > "$KS_TMP"
+        printf '%s' "$HYPERHLE_KEY_LINEAGE_B64" | base64 -d > "$LIN_TMP"
+        "$APKSIGNER" sign \
+          --ks "$KS_TMP" \
+          --ks-key-alias "${HYPERHLE_KEY_ALIAS:-hyperhle}" \
+          --ks-pass env:HYPERHLE_KEYSTORE_PASSWORD \
+          --v1-signing-enabled true \
+          --v2-signing-enabled true \
+          --v3-signing-enabled true \
+          --lineage "$LIN_TMP" \
+          HyperHLE-Reborn.apk
+
+    - uses: actions/upload-artifact@main
+      with:  
+        name: HyperHLE_Android_AArch64  
+        path: HyperHLE-Reborn.apk
+
+    - name: Publish trunk Android APK for in-app Software Update
+      if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        short_sha="$(git rev-parse --short=7 HEAD)"
+        notes_file="$(mktemp)"
+        {
+          printf 'HyperHLE trunk (%s)\n\n## Changelog\n\n' "$short_sha"
+          git log -n 6 --format='- `%h` **%an**: %s' HEAD
+        } > "$notes_file"
+        git tag -f trunk-latest HEAD
+        git push -f origin refs/tags/trunk-latest
+        if gh release view trunk-latest >/dev/null 2>&1; then
+          gh release edit trunk-latest \
+            --title "HyperHLE trunk ($short_sha)" \
+            --notes-file "$notes_file" \
+            --prerelease \
+            --latest=false
+          gh release upload trunk-latest HyperHLE-Reborn.apk --clobber
+        else
+          gh release create trunk-latest HyperHLE-Reborn.apk \
+            --target "$GITHUB_SHA" \
+            --title "HyperHLE trunk ($short_sha)" \
+            --notes-file "$notes_file" \
+            --prerelease \
+            --latest=false
+        fi
+
+  build-ios:
+    # The iOS app (platform/ios) and its packaging come from Applesauce
+    # (https://github.com/johnny901901901/Applesauce). This builds the three
+    # unsigned/fakesigned IPAs it ships and uploads each one on its own.
+    #
+    # It waits for check-hyperhle-release only to learn the version a release
+    # build will be tagged with; that job is skipped outside trunk pushes and
+    # manual runs, and the iOS build runs regardless.
+    needs: [check-hyperhle-release]
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ${{ fromJSON(inputs.capture_interface && '["iphoneos","iphonesimulator"]' || '["iphoneos"]') }}
+    runs-on: ${{ inputs.capture_interface && 'macos-15-intel' || 'macos-latest' }}
+    env:
+      HYPERHLE_VERSION: ${{ needs.check-hyperhle-release.outputs.should_release == 'true' && needs.check-hyperhle-release.outputs.version || '' }}
+
+    steps:
+      - name: Checkout touchHLE
+        uses: actions/checkout@main
+        with:
+          submodules: recursive
+          # Full history and tags: the app version comes from the latest
+          # release tag and the build number from the commit count.
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Select Xcode for the device or simulator
+        run: |
+          set -eu
+          xcode=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ "${{ matrix.sdk }}" == iphonesimulator && -d /Applications/Xcode_16.4.app ]]; then
+            xcode=/Applications/Xcode_16.4.app
+          fi
+          if [ -n "$xcode" ]; then
+            sudo xcode-select -s "$xcode/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Install build tools
+        run: brew install ninja ldid
+
+      - name: Install the iOS Rust target
+        run: |
+          if [[ "${{ matrix.sdk }}" == iphoneos ]]; then
+            rustup target add aarch64-apple-ios
+          elif [[ $(uname -m) == x86_64 ]]; then
+            rustup target add x86_64-apple-ios
+          else
+            rustup target add aarch64-apple-ios-sim
+          fi
+
+      - name: Type-check the iOS 15 host
+        if: matrix.sdk == 'iphonesimulator'
+        run: |
+          xcrun --sdk iphonesimulator swiftc -typecheck -target "$(uname -m)-apple-ios15.0-simulator" \
+            -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -import-objc-header platform/ios/Sources/TouchHLEHost-Bridging-Header.h platform/ios/Sources/*.swift
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@master
+        with:
+          key: ${{ matrix.sdk }}
+          workspaces: ". -> build/rust-ios-native"
+
+      - name: Try to get cached copy of Boost
+        id: cache-boost
+        uses: actions/cache@main
+        with:
+          path: vendor/boost
+          key: boost_1_81_0_macos
+
+      - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}
+        name: Download Boost
+        run: curl -L -O "https://archives.boost.io/release/1.81.0/source/boost_1_81_0.tar.gz"
+
+      - if: ${{ steps.cache-boost.outputs.cache-hit 
