@@ -69,6 +69,10 @@ jobs:
           unzip -q project.zip
           test -d PERA_FULLSCREEN-PERA-CORRECOES
 
+      - name: Configure Android SDK path
+        run: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > PERA_FULLSCREEN-PERA-CORRECOES/android/local.properties
+
       - name: Build APK
         working-directory: PERA_FULLSCREEN-PERA-CORRECOES/android
         run: gradle assembleRelease --no-daemon
