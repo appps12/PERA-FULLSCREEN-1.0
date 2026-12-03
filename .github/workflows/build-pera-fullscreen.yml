@@ -56,38 +56,50 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$REPO/releases/tags/v1.0" \
             | jq -r '.assets[] | select(.name == "PERA_FULLSCREEN-PERA-CORRECOES_SEM_WORKFLOW.zip") | .url')
+
           test -n "$ASSET_URL"
+
           curl -fL --retry 3 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/octet-stream" \
             "$ASSET_URL" -o project.zip
-          mkdir zip-project
+
+          mkdir -p zip-project
           unzip -q project.zip -d zip-project
+
           ZIP_ROOT="zip-project/PERA_FULLSCREEN-PERA-CORRECOES"
+
           test -f "$ZIP_ROOT/Cargo.toml"
           test -f "$ZIP_ROOT/Cargo.lock"
           test -f "$ZIP_ROOT/android/app/build.gradle"
+
           echo "ZIP modificado localizado."
 
       - name: Clone original source with all submodules
         run: |
           set -euo pipefail
+
           git clone --branch ios-host --single-branch --recurse-submodules \
             https://github.com/0xjohnnydev/Applesauce.git original-source
+
           git -C original-source submodule update --init --recursive
+
           test -f original-source/vendor/libxml2/CMakeLists.txt
           test -f original-source/vendor/stb/stb_image.h
           test -f original-source/vendor/stb/stb_image_write.h
           test -f original-source/vendor/dynarmic/CMakeLists.txt
           test -f original-source/vendor/SDL/CMakeLists.txt
+
           echo "Projeto original e submódulos completos."
 
       - name: Apply modified files over original source
         run: |
           set -euo pipefail
+
           ZIP_ROOT="zip-project/PERA_FULLSCREEN-PERA-CORRECOES"
 
           ZIP_VERSION=$(awk '/^\[workspace.package\]/{f=1;next} /^\[/{f=0} f && /^version = /{gsub(/[" ]/,"",$3); print $3; exit}' "$ZIP_ROOT/Cargo.toml")
+
           BASE_VERSION=$(awk '/^\[workspace.package\]/{f=1;next} /^\[/{f=0} f && /^version = /{gsub(/[" ]/,"",$3); print $3; exit}' original-source/Cargo.toml)
 
           test -n "$ZIP_VERSION"
@@ -110,17 +122,24 @@ jobs:
       - name: Restore Boost required by Dynarmic
         run: |
           set -euo pipefail
-          if [ ! -f original-source/vendor/boost/boost/version.hpp ]; then
-            mkdir -p original-source/vendor
-            cd original-source/vendor
+
+          BOOST_DIR="$GITHUB_WORKSPACE/original-source/vendor/boost"
+
+          if [ ! -f "$BOOST_DIR/boost/version.hpp" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/original-source/vendor"
+            cd "$GITHUB_WORKSPACE/original-source/vendor"
+
             curl -fL --retry 3 \
               https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.gz \
               -o boost.tar.gz
+
             tar -xzf boost.tar.gz
             mv boost_1_87_0 boost
             rm boost.tar.gz
           fi
-          test -f original-source/vendor/boost/boost/version.hpp
+
+          test -f "$BOOST_DIR/boost/version.hpp"
+          echo "Boost 1.87.0 verificado com sucesso."
 
       - name: Configure Android SDK
         run: |
@@ -133,6 +152,7 @@ jobs:
       - name: Fix SDL2 library copy directory
         run: |
           set -euo pipefail
+
           python3 - <<'PY'
           from pathlib import Path
 
@@ -143,9 +163,11 @@ jobs:
 
           for line in lines:
               result.append(line)
+
               if line.strip() == 'let deps_path = target_path.join("deps");':
                   indent = line[:len(line) - len(line.lstrip())]
                   fix = indent + 'fs::create_dir_all(&deps_path).expect("Could not create SDL2 deps directory");'
+
                   if fix not in lines:
                       result.append(fix)
 
@@ -164,10 +186,14 @@ jobs:
       - name: Verify APK
         run: |
           set -euo pipefail
+
           APK=$(find original-source/android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -n1)
+
           test -n "$APK"
+
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtouchHLE.so'
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
+
           echo "APK verificado: $APK"
 
       - name: Upload APK
