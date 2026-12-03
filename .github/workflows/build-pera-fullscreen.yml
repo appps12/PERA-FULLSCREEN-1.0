@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout repository
+      - name: Checkout workflow repository
         uses: actions/checkout@v4
 
       - name: Set up Java 17
@@ -57,70 +57,114 @@ jobs:
             "https://api.github.com/repos/$REPO/releases/tags/v1.0" \
             | jq -r '.assets[] | select(.name == "PERA_FULLSCREEN-PERA-CORRECOES_SEM_WORKFLOW.zip") | .url')
           test -n "$ASSET_URL"
-          curl -fL \
+          curl -fL --retry 3 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/octet-stream" \
             "$ASSET_URL" -o project.zip
-          unzip -Z1 project.zip | grep -q '^PERA_FULLSCREEN-PERA-CORRECOES/Cargo.toml$'
-          unzip -Z1 project.zip | grep -q '^PERA_FULLSCREEN-PERA-CORRECOES/Cargo.lock$'
+          mkdir zip-project
+          unzip -q project.zip -d zip-project
+          ZIP_ROOT="zip-project/PERA_FULLSCREEN-PERA-CORRECOES"
+          test -f "$ZIP_ROOT/Cargo.toml"
+          test -f "$ZIP_ROOT/Cargo.lock"
+          test -f "$ZIP_ROOT/android/app/build.gradle"
+          echo "ZIP modificado localizado."
 
-      - name: Extract modified project
+      - name: Clone original source with all submodules
         run: |
           set -euo pipefail
-          unzip -q project.zip
-          test -f PERA_FULLSCREEN-PERA-CORRECOES/android/app/build.gradle
-          test -f PERA_FULLSCREEN-PERA-CORRECOES/Cargo.lock
+          git clone --branch ios-host --single-branch --recurse-submodules \
+            https://github.com/0xjohnnydev/Applesauce.git original-source
+          git -C original-source submodule update --init --recursive
+          test -f original-source/vendor/libxml2/CMakeLists.txt
+          test -f original-source/vendor/stb/stb_image.h
+          test -f original-source/vendor/stb/stb_image_write.h
+          test -f original-source/vendor/dynarmic/CMakeLists.txt
+          test -f original-source/vendor/SDL/CMakeLists.txt
+          echo "Projeto original e submódulos completos."
 
-      - name: Restore missing stb_image header
+      - name: Apply modified files over original source
         run: |
           set -euo pipefail
-          mkdir -p PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb
-          curl -fL --retry 3 \
-            https://raw.githubusercontent.com/nothings/stb/master/stb_image.h \
-            -o PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb/stb_image.h
-          test -s PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb/stb_image.h
+          ZIP_ROOT="zip-project/PERA_FULLSCREEN-PERA-CORRECOES"
 
-      - name: Restore missing Boost
+          ZIP_VERSION=$(awk '/^\[workspace.package\]/{f=1;next} /^\[/{f=0} f && /^version = /{gsub(/[" ]/,"",$3); print $3; exit}' "$ZIP_ROOT/Cargo.toml")
+          BASE_VERSION=$(awk '/^\[workspace.package\]/{f=1;next} /^\[/{f=0} f && /^version = /{gsub(/[" ]/,"",$3); print $3; exit}' original-source/Cargo.toml)
+
+          test -n "$ZIP_VERSION"
+          test "$ZIP_VERSION" = "$BASE_VERSION"
+
+          rsync -a --checksum \
+            --exclude='/.git/***' \
+            --exclude='/.gitmodules' \
+            --exclude='/vendor/***' \
+            "$ZIP_ROOT/" original-source/
+
+          test -f original-source/src/frameworks/libxml2_wrapper/build.rs
+          test -f original-source/vendor/libxml2/CMakeLists.txt
+          test -f original-source/src/image/stb_image_wrapper/lib.c
+          test -f original-source/vendor/stb/stb_image_write.h
+          test -f original-source/android/app/build.gradle
+
+          echo "Modificações aplicadas; dependências originais preservadas."
+
+      - name: Restore Boost required by Dynarmic
         run: |
           set -euo pipefail
-          mkdir -p PERA_FULLSCREEN-PERA-CORRECOES/vendor
-          cd PERA_FULLSCREEN-PERA-CORRECOES/vendor
-          curl -fL --retry 3 \
-            https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.gz \
-            -o boost.tar.gz
-          tar -xzf boost.tar.gz
-          mv boost_1_87_0 boost
-          rm boost.tar.gz
-          test -f boost/boost/version.hpp
-          echo "Boost restaurado."
+          if [ ! -f original-source/vendor/boost/boost/version.hpp ]; then
+            mkdir -p original-source/vendor
+            cd original-source/vendor
+            curl -fL --retry 3 \
+              https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.gz \
+              -o boost.tar.gz
+            tar -xzf boost.tar.gz
+            mv boost_1_87_0 boost
+            rm boost.tar.gz
+          fi
+          test -f original-source/vendor/boost/boost/version.hpp
 
       - name: Configure Android SDK
         run: |
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > PERA_FULLSCREEN-PERA-CORRECOES/android/local.properties
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > original-source/android/local.properties
 
       - name: Fetch locked Rust dependencies
-        working-directory: PERA_FULLSCREEN-PERA-CORRECOES
+        working-directory: original-source
         run: cargo fetch --locked
 
-      - name: Fix SDL2 library copy
-        shell: bash
+      - name: Fix SDL2 library copy directory
         run: |
           set -euo pipefail
-          BUILD_RS="$(find "$HOME/.cargo/git/checkouts" -path '*/sdl2-sys/build.rs' -type f -print -quit)"
-          test -n "$BUILD_RS"
-          grep -q 'let deps_path = target_path.join("deps");' "$BUILD_RS"
-          sed -i '/let deps_path = target_path.join("deps");/a\    fs::create_dir_all(\&deps_path).expect("Could not create SDL2 deps directory");' "$BUILD_RS"
-          echo "Correção SDL2 aplicada."
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("original-source/vendor/rust-sdl2/sdl2-sys/build.rs")
+          source = path.read_text()
+          lines = source.splitlines()
+          result = []
+
+          for line in lines:
+              result.append(line)
+              if line.strip() == 'let deps_path = target_path.join("deps");':
+                  indent = line[:len(line) - len(line.lstrip())]
+                  fix = indent + 'fs::create_dir_all(&deps_path).expect("Could not create SDL2 deps directory");'
+                  if fix not in lines:
+                      result.append(fix)
+
+          updated = "\n".join(result) + "\n"
+
+          if updated == source and 'fs::create_dir_all(&deps_path)' not in source:
+              raise SystemExit("Não encontrei o ponto esperado para corrigir o SDL2.")
+
+          path.write_text(updated)
+          PY
 
       - name: Build modified APK
-        working-directory: PERA_FULLSCREEN-PERA-CORRECOES/android
+        working-directory: original-source/android
         run: gradle assembleRelease --no-daemon
 
       - name: Verify APK
-        shell: bash
         run: |
           set -euo pipefail
-          APK=$(find PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -n1)
+          APK=$(find original-source/android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -n1)
           test -n "$APK"
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtouchHLE.so'
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
@@ -130,6 +174,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PERA-FULLSCREEN-1.0-APK
-          path: PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/release/*.apk
+          path: original-source/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           
