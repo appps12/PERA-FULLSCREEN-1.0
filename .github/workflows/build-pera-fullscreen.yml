@@ -71,6 +71,17 @@ jobs:
           test -f PERA_FULLSCREEN-PERA-CORRECOES/android/app/build.gradle
           test -f PERA_FULLSCREEN-PERA-CORRECOES/Cargo.lock
 
+      - name: Restore missing stb_image header
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb
+          curl -fL \
+            https://raw.githubusercontent.com/nothings/stb/master/stb_image.h \
+            -o PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb/stb_image.h
+          test -s PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb/stb_image.h
+          echo "stb_image.h restaurado."
+
       - name: Configure Android SDK
         run: |
           echo "sdk.dir=$ANDROID_SDK_ROOT" > PERA_FULLSCREEN-PERA-CORRECOES/android/local.properties
@@ -86,8 +97,8 @@ jobs:
           BUILD_RS="$(find "$HOME/.cargo/git/checkouts" -path '*/sdl2-sys/build.rs' -type f -print -quit)"
           test -n "$BUILD_RS"
           grep -q 'let deps_path = target_path.join("deps");' "$BUILD_RS"
-          sed -i '/let deps_path = target_path.join("deps");/a\    fs::create_dir_all(&deps_path).expect("Could not create SDL2 deps directory");' "$BUILD_RS"
-          echo "SDL2 deps directory fix applied."
+          sed -i '/let deps_path = target_path.join("deps");/a\    fs::create_dir_all(\&deps_path).expect("Could not create SDL2 deps directory");' "$BUILD_RS"
+          echo "Correção SDL2 aplicada."
 
       - name: Build modified APK
         working-directory: PERA_FULLSCREEN-PERA-CORRECOES/android
@@ -101,7 +112,7 @@ jobs:
           test -n "$APK"
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtouchHLE.so'
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
-          echo "APK verified: $APK"
+          echo "APK verificado: $APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
