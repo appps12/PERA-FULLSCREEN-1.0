@@ -112,14 +112,12 @@ jobs:
             --exclude='/vendor/***' \
             "$ZIP_ROOT/" original-source/
 
-          # Restaurar somente a dependência AAC modificada do ZIP.
           if [ -d "$ZIP_ROOT/vendor/symphonia-codec-aac" ]; then
             mkdir -p original-source/vendor
             rsync -a "$ZIP_ROOT/vendor/symphonia-codec-aac/" \
               original-source/vendor/symphonia-codec-aac/
           else
-            echo "ERRO: vendor/symphonia-codec-aac não existe no ZIP."
-            echo "Pastas vendor encontradas:"
+            echo "ERRO: dependência symphonia-codec-aac ausente no ZIP."
             find "$ZIP_ROOT/vendor" -maxdepth 2 -type d 2>/dev/null | head -40 || true
             exit 1
           fi
@@ -131,7 +129,7 @@ jobs:
           test -f original-source/vendor/stb/stb_image_write.h
           test -f original-source/android/app/build.gradle
 
-          echo "Modificações e dependência AAC verificadas."
+          echo "Modificações aplicadas."
 
       - name: Restore Boost required by Dynarmic
         run: |
@@ -153,7 +151,7 @@ jobs:
           fi
 
           test -f "$BOOST_DIR/boost/version.hpp"
-          echo "Boost 1.87.0 verificado."
+          echo "Boost verificado."
 
       - name: Configure Android SDK
         run: |
@@ -163,35 +161,15 @@ jobs:
         working-directory: original-source
         run: cargo fetch --locked
 
-      - name: Fix SDL2 library copy directory
+      - name: Prepare SDL2 destination directory
         run: |
           set -euo pipefail
 
-          python3 - <<'PY'
-          from pathlib import Path
+          mkdir -p original-source/target/aarch64-linux-android/release/deps
 
-          path = Path("original-source/vendor/rust-sdl2/sdl2-sys/build.rs")
-          source = path.read_text()
-          lines = source.splitlines()
-          result = []
+          test -d original-source/target/aarch64-linux-android/release/deps
 
-          for line in lines:
-              result.append(line)
-
-              if line.strip() == 'let deps_path = target_path.join("deps");':
-                  indent = line[:len(line) - len(line.lstrip())]
-                  fix = indent + 'fs::create_dir_all(&deps_path).expect("Could not create SDL2 deps directory");'
-
-                  if fix not in lines:
-                      result.append(fix)
-
-          updated = "\n".join(result) + "\n"
-
-          if updated == source and 'fs::create_dir_all(&deps_path)' not in source:
-              raise SystemExit("Não encontrei o ponto esperado para corrigir o SDL2.")
-
-          path.write_text(updated)
-          PY
+          echo "Pasta de destino do SDL2 preparada."
 
       - name: Build modified APK
         working-directory: original-source/android
