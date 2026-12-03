@@ -10,6 +10,9 @@ on:
 jobs:
   build-rust:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: PERA_FULLSCREEN-PERA-CORRECOES
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,6 +26,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: PERA_FULLSCREEN-PERA-CORRECOES
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -30,11 +35,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: rust-release-linux
-          path: target/release/*
+          path: PERA_FULLSCREEN-PERA-CORRECOES/target/release/*
           if-no-files-found: ignore
 
   build-android:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: PERA_FULLSCREEN-PERA-CORRECOES/android
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,12 +56,11 @@ jobs:
       - uses: android-actions/setup-android@v3
 
       - name: Build Android APK
-        working-directory: android
         run: chmod +x gradlew && ./gradlew assembleDebug
 
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: android/app/build/outputs/apk/**/*.apk
+          path: PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/**/*.apk
           if-no-files-found: ignore
           
