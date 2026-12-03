@@ -14,6 +14,9 @@ jobs:
   build:
     runs-on: ubuntu-22.04
 
+    env:
+      NDK_VERSION: 30.0.16248370
+
     steps:
       - name: Checkout workflow repository
         uses: actions/checkout@v4
@@ -29,8 +32,20 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Install Android NDK
-        run: sdkmanager "ndk;25.2.9519653"
+      - name: Install Android NDK 30
+        run: |
+          set -euo pipefail
+
+          sdkmanager "ndk;$NDK_VERSION"
+
+          NDK_DIR="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+
+          test -f "$NDK_DIR/source.properties"
+
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+          echo "NDK $NDK_VERSION instalado."
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -91,7 +106,7 @@ jobs:
           test -f original-source/vendor/dynarmic/CMakeLists.txt
           test -f original-source/vendor/SDL/CMakeLists.txt
 
-          echo "Projeto original e submódulos completos."
+          echo "Projeto original completo."
 
       - name: Apply modified files over original source
         run: |
@@ -117,18 +132,28 @@ jobs:
             rsync -a "$ZIP_ROOT/vendor/symphonia-codec-aac/" \
               original-source/vendor/symphonia-codec-aac/
           else
-            echo "ERRO: dependência symphonia-codec-aac ausente."
+            echo "ERRO: symphonia-codec-aac ausente."
             exit 1
           fi
 
           test -f original-source/vendor/symphonia-codec-aac/Cargo.toml
-          test -f original-source/src/frameworks/libxml2_wrapper/build.rs
-          test -f original-source/vendor/libxml2/CMakeLists.txt
-          test -f original-source/src/image/stb_image_wrapper/lib.c
-          test -f original-source/vendor/stb/stb_image_write.h
           test -f original-source/android/app/build.gradle
 
-          echo "Modificações aplicadas."
+          echo "Modificações de fullscreen aplicadas."
+
+      - name: Configure project to use NDK 30
+        run: |
+          set -euo pipefail
+
+          GRADLE_FILE="original-source/android/app/build.gradle"
+
+          sed -i -E \
+            's/ndkVersion "[^"]+"/ndkVersion "30.0.16248370"/' \
+            "$GRADLE_FILE"
+
+          grep -q 'ndkVersion "30.0.16248370"' "$GRADLE_FILE"
+
+          echo "Gradle configurado para NDK 30."
 
       - name: Restore Boost required by Dynarmic
         run: |
@@ -167,19 +192,34 @@ jobs:
 
           mkdir -p original-source/target/aarch64-linux-android/release/deps
 
-          test -d original-source/target/aarch64-linux-android/release/deps
+          echo "Destino SDL2 preparado."
 
-          echo "Pasta SDL2 preparada."
+      - name: Verify NDK C++ runtime symbol
+        run: |
+          set -euo pipefail
+
+          NDK_DIR="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+
+          LIBCXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+
+          SYMBOL="_ZTTNSt6__ndk114basic_ifstreamIcNS_11char_traitsIcEEEE"
+
+          test -f "$LIBCXX"
+
+          if ! readelf --dyn-syms -W "$LIBCXX" | grep -F "$SYMBOL" | grep -v ' UND '; then
+            echo "ERRO: NDK não fornece o símbolo C++ exigido."
+            exit 1
+          fi
+
+          echo "Símbolo exigido encontrado no runtime NDK."
 
       - name: Install matching Android C++ runtime
         run: |
           set -euo pipefail
 
-          NDK_DIR="$ANDROID_SDK_ROOT/ndk/25.2.9519653"
+          NDK_DIR="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
 
           LIBCXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-
-          test -f "$LIBCXX"
 
           DEST="original-source/android/app/src/main/jniLibs/arm64-v8a"
 
@@ -189,17 +229,24 @@ jobs:
 
           rm -f original-source/android/app/jniLibs/arm64-v8a/libc++_shared.so
 
-          echo "Runtime C++ único instalado."
+          cmp "$LIBCXX" "$DEST/libc++_shared.so"
+
+          echo "Runtime C++ do NDK 30 instalado."
 
       - name: Build modified APK
         working-directory: original-source/android
-        run: gradle assembleRelease --no-daemon
+        run: |
+          gradle assembleRelease --no-daemon
 
       - name: Verify APK
         run: |
           set -euo pipefail
 
-          NDK_DIR="$ANDROID_SDK_ROOT/ndk/25.2.9519653"
+          NDK_DIR="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+
+          LIBCXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+
+          SYMBOL="_ZTTNSt6__ndk114basic_ifstreamIcNS_11char_traitsIcEEEE"
 
           APK=$(find original-source/android/app/build/outputs/apk/release \
             -maxdepth 1 -name '*.apk' -type f | head -n1)
@@ -215,11 +262,15 @@ jobs:
           test -f lib/arm64-v8a/libSDL2.so
           test -f lib/arm64-v8a/libc++_shared.so
 
-          LIBCXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-
           cmp "$LIBCXX" lib/arm64-v8a/libc++_shared.so
 
-          echo "APK verificado com runtime C++ do NDK."
+          if ! readelf --dyn-syms -W lib/arm64-v8a/libc++_shared.so \
+            | grep -F "$SYMBOL" | grep -v ' UND '; then
+            echo "ERRO: APK ainda não fornece o símbolo necessário."
+            exit 1
+          fi
+
+          echo "APK verificado: runtime C++ fornece o símbolo exigido."
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
