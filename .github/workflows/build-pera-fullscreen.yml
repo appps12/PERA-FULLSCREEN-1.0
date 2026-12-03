@@ -51,6 +51,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+
           ASSET_URL=$(curl -fsSL \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -111,13 +112,26 @@ jobs:
             --exclude='/vendor/***' \
             "$ZIP_ROOT/" original-source/
 
+          # Restaurar somente a dependência AAC modificada do ZIP.
+          if [ -d "$ZIP_ROOT/vendor/symphonia-codec-aac" ]; then
+            mkdir -p original-source/vendor
+            rsync -a "$ZIP_ROOT/vendor/symphonia-codec-aac/" \
+              original-source/vendor/symphonia-codec-aac/
+          else
+            echo "ERRO: vendor/symphonia-codec-aac não existe no ZIP."
+            echo "Pastas vendor encontradas:"
+            find "$ZIP_ROOT/vendor" -maxdepth 2 -type d 2>/dev/null | head -40 || true
+            exit 1
+          fi
+
+          test -f original-source/vendor/symphonia-codec-aac/Cargo.toml
           test -f original-source/src/frameworks/libxml2_wrapper/build.rs
           test -f original-source/vendor/libxml2/CMakeLists.txt
           test -f original-source/src/image/stb_image_wrapper/lib.c
           test -f original-source/vendor/stb/stb_image_write.h
           test -f original-source/android/app/build.gradle
 
-          echo "Modificações aplicadas; dependências originais preservadas."
+          echo "Modificações e dependência AAC verificadas."
 
       - name: Restore Boost required by Dynarmic
         run: |
@@ -139,7 +153,7 @@ jobs:
           fi
 
           test -f "$BOOST_DIR/boost/version.hpp"
-          echo "Boost 1.87.0 verificado com sucesso."
+          echo "Boost 1.87.0 verificado."
 
       - name: Configure Android SDK
         run: |
