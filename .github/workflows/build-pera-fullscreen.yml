@@ -10,13 +10,19 @@ on:
 jobs:
   build-rust:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: PERA_FULLSCREEN-PERA-CORRECOES
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Find Cargo.toml directory
+        id: find_cargo
+        run: |
+          ls -la
+          CARGO_PATH=$(find . -maxdepth 3 -name "Cargo.toml" -not -path "*/target/*" | head -n 1)
+          echo "Encontrado: $CARGO_PATH"
+          DIR=$(dirname "$CARGO_PATH")
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
         run: |
@@ -25,42 +31,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: PERA_FULLSCREEN-PERA-CORRECOES
-
       - name: Build release binary
+        working-directory: ${{ steps.find_cargo.outputs.dir }}
         run: cargo build --release --locked
 
       - uses: actions/upload-artifact@v4
         with:
           name: rust-release-linux
-          path: PERA_FULLSCREEN-PERA-CORRECOES/target/release/*
-          if-no-files-found: ignore
-
-  build-android:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: PERA_FULLSCREEN-PERA-CORRECOES/android
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - uses: android-actions/setup-android@v3
-
-      - name: Build Android APK
-        run: chmod +x gradlew && ./gradlew assembleDebug
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-apk
-          path: PERA_FULLSCREEN-PERA-CORRECOES/android/app/build/outputs/apk/**/*.apk
+          path: ${{ steps.find_cargo.outputs.dir }}/target/release/*
           if-no-files-found: ignore
           
