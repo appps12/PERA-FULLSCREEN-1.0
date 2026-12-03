@@ -1,281 +1,70 @@
-
-name: Build PERA Fullscreen APK
-
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
-
-permissions:
-  contents: read
-
-jobs:
-  build:
-    runs-on: ubuntu-22.04
-
-    env:
-      NDK_VERSION: 30.0.16248370
-
-    steps:
-      - name: Checkout workflow repository
-        uses: actions/checkout@v4
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
-
-      - name: Install Android NDK 30
+- name: Patch SDL2 for NDK 30
         run: |
           set -euo pipefail
 
-          sdkmanager "ndk;$NDK_VERSION"
-
-          NDK_DIR="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
-
-          test -f "$NDK_DIR/source.properties"
-
-          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
-
-          echo "NDK $NDK_VERSION instalado."
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
-
-      - name: Download modified project ZIP
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          ASSET_URL=$(curl -fsSL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/releases/tags/v1.0" \
-            | jq -r '.assets[] | select(.name == "PERA_FULLSCREEN-PERA-CORRECOES_SEM_WORKFLOW.zip") | .url')
-
-          test -n "$ASSET_URL"
-
-          curl -fL --retry 3 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/octet-stream" \
-            "$ASSET_URL" -o project.zip
-
-          mkdir -p zip-project
-          unzip -q project.zip -d zip-project
-
-          ZIP_ROOT="zip-project/PERA_FULLSCREEN-PERA-CORRECOES"
-
-          test -f "$ZIP_ROOT/Cargo.toml"
-          test -f "$ZIP_ROOT/Cargo.lock"
-          test -f "$ZIP_ROOT/android/app/build.gradle"
-
-          echo "ZIP modificado localizado."
-
-      - name: Clone original source with all submodules
-        run: |
-          set -euo pipefail
-
-          git clone --branch ios-host --single-branch --recurse-submodules \
-            https://github.com/0xjohnnydev/Applesauce.git original-source
-
-          git -C original-source submodule update --init --recursive
-
-          test -f original-source/vendor/libxml2/CMakeLists.txt
-          test -f original-source/vendor/stb/stb_image.h
-          test -f original-source/vendor/stb/stb_image_write.h
-          test -f original-source/vendor/dynarmic/CMakeLists.txt
-          test -f original-source/vendor/SDL/CMakeLists.txt
-
-          echo "Projeto original completo."
-
-      - name: Apply modified files over original source
-        run: |
-          set -euo pipefail
-
-          ZIP_ROOT="zip-project/PERA_FULLSCREEN-PERA-CORRECOES"
-
-          ZIP_VERSION=$(awk '/^\[workspace.package\]/{f=1;next} /^\[/{f=0} f && /^version = /{gsub(/[" ]/,"",$3); print $3; exit}' "$ZIP_ROOT/Cargo.toml")
-
-          BASE_VERSION=$(awk '/^\[workspace.package\]/{f=1;next} /^\[/{f=0} f && /^version = /{gsub(/[" ]/,"",$3); print $3; exit}' original-source/Cargo.toml)
-
-          test -n "$ZIP_VERSION"
-          test "$ZIP_VERSION" = "$BASE_VERSION"
-
-          rsync -a --checksum \
-            --exclude='/.git/***' \
-            --exclude='/.gitmodules' \
-            --exclude='/vendor/***' \
-            "$ZIP_ROOT/" original-source/
-
-          if [ -d "$ZIP_ROOT/vendor/symphonia-codec-aac" ]; then
-            mkdir -p original-source/vendor
-            rsync -a "$ZIP_ROOT/vendor/symphonia-codec-aac/" \
-              original-source/vendor/symphonia-codec-aac/
-          else
-            echo "ERRO: symphonia-codec-aac ausente."
-            exit 1
-          fi
-
-          test -f original-source/vendor/symphonia-codec-aac/Cargo.toml
-          test -f original-source/android/app/build.gradle
-
-          echo "Modificações de fullscreen aplicadas."
-
-      - name: Configure project to use NDK 30
-        run: |
-          set -euo pipefail
-
-          GRADLE_FILE="original-source/android/app/build.gradle"
-
-          sed -i -E \
-            's/ndkVersion "[^"]+"/ndkVersion "30.0.16248370"/' \
-            "$GRADLE_FILE"
-
-          grep -q 'ndkVersion "30.0.16248370"' "$GRADLE_FILE"
-
-          echo "Gradle configurado para NDK 30."
-
-      - name: Restore Boost required by Dynarmic
-        run: |
-          set -euo pipefail
-
-          BOOST_DIR="$GITHUB_WORKSPACE/original-source/vendor/boost"
-
-          if [ ! -f "$BOOST_DIR/boost/version.hpp" ]; then
-            mkdir -p "$GITHUB_WORKSPACE/original-source/vendor"
-            cd "$GITHUB_WORKSPACE/original-source/vendor"
-
-            curl -fL --retry 3 \
-              https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.gz \
-              -o boost.tar.gz
-
-            tar -xzf boost.tar.gz
-            mv boost_1_87_0 boost
-            rm boost.tar.gz
-          fi
-
-          test -f "$BOOST_DIR/boost/version.hpp"
-
-          echo "Boost verificado."
-
-      - name: Configure Android SDK
-        run: |
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > original-source/android/local.properties
-
-      - name: Fetch locked Rust dependencies
-        working-directory: original-source
-        run: cargo fetch --locked
-
-      - name: Prepare SDL2 destination directory
-        run: |
-          set -euo pipefail
-
-          mkdir -p original-source/target/aarch64-linux-android/release/deps
-
-          echo "Destino SDL2 preparado."
-
-      - name: Verify NDK C++ runtime symbol
-        run: |
-          set -euo pipefail
-
-          NDK_DIR="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
-
-          LIBCXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-
-          SYMBOL="_ZTTNSt6__ndk114basic_ifstreamIcNS_11char_traitsIcEEEE"
-
-          test -f "$LIBCXX"
-
-          if ! readelf --dyn-syms -W "$LIBCXX" | grep -F "$SYMBOL" | grep -v ' UND '; then
-            echo "ERRO: NDK não fornece o símbolo C++ exigido."
-            exit 1
-          fi
-
-          echo "Símbolo exigido encontrado no runtime NDK."
-
-      - name: Install matching Android C++ runtime
-        run: |
-          set -euo pipefail
-
-          NDK_DIR="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
-
-          LIBCXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-
-          DEST="original-source/android/app/src/main/jniLibs/arm64-v8a"
-
-          mkdir -p "$DEST"
-
-          cp -f "$LIBCXX" "$DEST/libc++_shared.so"
-
-          rm -f original-source/android/app/jniLibs/arm64-v8a/libc++_shared.so
-
-          cmp "$LIBCXX" "$DEST/libc++_shared.so"
-
-          echo "Runtime C++ do NDK 30 instalado."
-
-      - name: Build modified APK
-        working-directory: original-source/android
-        run: |
-          gradle assembleRelease --no-daemon
-
-      - name: Verify APK
-        run: |
-          set -euo pipefail
-
-          NDK_DIR="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
-
-          LIBCXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-
-          SYMBOL="_ZTTNSt6__ndk114basic_ifstreamIcNS_11char_traitsIcEEEE"
-
-          APK=$(find original-source/android/app/build/outputs/apk/release \
-            -maxdepth 1 -name '*.apk' -type f | head -n1)
-
-          test -n "$APK"
-
-          mkdir -p apk-check
-          cd apk-check
-
-          unzip -q "../$APK"
-
-          test -f lib/arm64-v8a/libtouchHLE.so
-          test -f lib/arm64-v8a/libSDL2.so
-          test -f lib/arm64-v8a/libc++_shared.so
-
-          cmp "$LIBCXX" lib/arm64-v8a/libc++_shared.so
-
-          if ! readelf --dyn-syms -W lib/arm64-v8a/libc++_shared.so \
-            | grep -F "$SYMBOL" | grep -v ' UND '; then
-            echo "ERRO: APK ainda não fornece o símbolo necessário."
-            exit 1
-          fi
-
-          echo "APK verificado: runtime C++ fornece o símbolo exigido."
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: PERA-FULLSCREEN-1.0-APK
-          path: original-source/android/app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
+          FILE=$(find "$HOME/.cargo/git/checkouts" \
+            -path '*/sdl2-sys/SDL/src/sensor/android/SDL_androidsensor.c' \
+            -type f | head -n 1)
+
+          test -n "$FILE"
+
+          python3 - "$FILE" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+
+          old = """        if (ALooper_pollAll(-1, NULL, &events, (void **)&source) == LOOPER_ID_USER) {
+                      SDL_LockSensors();
+                      for (i = 0; i < SDL_sensors_count; ++i) {
+                          if (!SDL_sensors[i].event_queue) {
+                              continue;
+                          }
+
+                          SDL_zero(event);
+                          while (ASensorEventQueue_getEvents(SDL_sensors[i].event_queue, &event, 1) > 0) {
+                              SDL_SendSensorUpdate(timestamp, SDL_sensors[i].sensor, timestamp, event.data, SDL_arraysize(event.data));
+                          }
+                      }
+                      SDL_UnlockSensors();
+                  }"""
+
+          new = """        SDL_bool done = SDL_FALSE;
+
+                  while (!done) {
+                      int result;
+
+                      result = ALooper_pollOnce(-1, NULL, &events, (void **)&source);
+                      if (result == LOOPER_ID_USER) {
+                          SDL_LockSensors();
+                          for (i = 0; i < SDL_sensors_count; ++i) {
+                              if (!SDL_sensors[i].event_queue) {
+                                  continue;
+                              }
+
+                              SDL_zero(event);
+                              while (ASensorEventQueue_getEvents(SDL_sensors[i].event_queue, &event, 1) > 0) {
+                                  SDL_SendSensorUpdate(timestamp, SDL_sensors[i].sensor, timestamp, event.data, SDL_arraysize(event.data));
+                              }
+                          }
+                          SDL_UnlockSensors();
+                      }
+
+                      if (result < 0) {
+                          done = SDL_TRUE;
+                      }
+                  }"""
+
+          if "ALooper_pollOnce" in source and "ALooper_pollAll" not in source:
+              print("SDL2 já está corrigido.")
+          elif old in source:
+              path.write_text(source.replace(old, new, 1))
+              print("SDL2 corrigido para NDK 30.")
+          else:
+              raise SystemExit("ERRO: bloco SDL2 não corresponde; nenhuma alteração aplicada.")
+
+          if "ALooper_pollAll" in path.read_text():
+              raise SystemExit("ERRO: ainda existe ALooper_pollAll.")
+          PY
           
