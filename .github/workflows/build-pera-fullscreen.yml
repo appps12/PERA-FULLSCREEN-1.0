@@ -72,15 +72,26 @@ jobs:
           test -f PERA_FULLSCREEN-PERA-CORRECOES/Cargo.lock
 
       - name: Restore missing stb_image header
-        shell: bash
         run: |
           set -euo pipefail
           mkdir -p PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb
-          curl -fL \
+          curl -fL --retry 3 \
             https://raw.githubusercontent.com/nothings/stb/master/stb_image.h \
             -o PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb/stb_image.h
           test -s PERA_FULLSCREEN-PERA-CORRECOES/vendor/stb/stb_image.h
-          echo "stb_image.h restaurado."
+
+      - name: Restore missing Boost
+        run: |
+          set -euo pipefail
+          cd PERA_FULLSCREEN-PERA-CORRECOES/vendor
+          curl -fL --retry 3 \
+            https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.gz \
+            -o boost.tar.gz
+          tar -xzf boost.tar.gz
+          mv boost_1_87_0 boost
+          rm boost.tar.gz
+          test -f boost/boost/version.hpp
+          echo "Boost restaurado."
 
       - name: Configure Android SDK
         run: |
