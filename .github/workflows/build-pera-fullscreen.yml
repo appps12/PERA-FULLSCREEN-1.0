@@ -1,4 +1,5 @@
-- name: Patch SDL2 for NDK 30
+
+      - name: Patch SDL2 for NDK 30
         run: |
           set -euo pipefail
 
