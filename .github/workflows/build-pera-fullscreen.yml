@@ -74,8 +74,6 @@ jobs:
           test -f "$ZIP_ROOT/Cargo.lock"
           test -f "$ZIP_ROOT/android/app/build.gradle"
 
-          echo "ZIP modificado localizado."
-
       - name: Clone original source with all submodules
         run: |
           set -euo pipefail
@@ -90,8 +88,6 @@ jobs:
           test -f original-source/vendor/stb/stb_image_write.h
           test -f original-source/vendor/dynarmic/CMakeLists.txt
           test -f original-source/vendor/SDL/CMakeLists.txt
-
-          echo "Projeto original e submódulos completos."
 
       - name: Apply modified files over original source
         run: |
@@ -117,19 +113,12 @@ jobs:
             rsync -a "$ZIP_ROOT/vendor/symphonia-codec-aac/" \
               original-source/vendor/symphonia-codec-aac/
           else
-            echo "ERRO: dependência symphonia-codec-aac ausente no ZIP."
-            find "$ZIP_ROOT/vendor" -maxdepth 2 -type d 2>/dev/null | head -40 || true
+            echo "Dependência symphonia-codec-aac ausente."
             exit 1
           fi
 
           test -f original-source/vendor/symphonia-codec-aac/Cargo.toml
-          test -f original-source/src/frameworks/libxml2_wrapper/build.rs
-          test -f original-source/vendor/libxml2/CMakeLists.txt
-          test -f original-source/src/image/stb_image_wrapper/lib.c
-          test -f original-source/vendor/stb/stb_image_write.h
           test -f original-source/android/app/build.gradle
-
-          echo "Modificações aplicadas."
 
       - name: Restore Boost required by Dynarmic
         run: |
@@ -151,7 +140,6 @@ jobs:
           fi
 
           test -f "$BOOST_DIR/boost/version.hpp"
-          echo "Boost verificado."
 
       - name: Configure Android SDK
         run: |
@@ -163,13 +151,26 @@ jobs:
 
       - name: Prepare SDL2 destination directory
         run: |
-          set -euo pipefail
-
           mkdir -p original-source/target/aarch64-linux-android/release/deps
 
-          test -d original-source/target/aarch64-linux-android/release/deps
+      - name: Install matching Android C++ runtime
+        run: |
+          set -euo pipefail
 
-          echo "Pasta de destino do SDL2 preparada."
+          NDK_DIR="$ANDROID_SDK_ROOT/ndk/25.2.9519653"
+
+          LIBCXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+
+          test -f "$LIBCXX"
+
+          DEST="original-source/android/app/jniLibs/arm64-v8a"
+          mkdir -p "$DEST"
+
+          cp -f "$LIBCXX" "$DEST/libc++_shared.so"
+
+          cmp "$LIBCXX" "$DEST/libc++_shared.so"
+
+          echo "Runtime C++ do NDK instalado e conferido."
 
       - name: Build modified APK
         working-directory: original-source/android
@@ -185,8 +186,14 @@ jobs:
 
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtouchHLE.so'
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libc++_shared.so'
 
-          echo "APK verificado: $APK"
+          mkdir -p apk-check
+          cd apk-check
+          unzip -q "../$APK"
+
+          cmp "../$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            lib/arm64-v8a/libc++_shared.so
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
